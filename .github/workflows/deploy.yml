@@ -6,6 +6,11 @@ on:
   push:
     branches: [deploy]
   workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: Create the initial DocuMind services and public load balancer in Sydney
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,9 +29,9 @@ jobs:
 
   deploy:
     needs: validate
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/deploy'
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/deploy' || (inputs.bootstrap && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     concurrency:
       group: deploy-backend
       cancel-in-progress: false
@@ -34,7 +39,7 @@ jobs:
       AWS_REGION: ${{ vars.AWS_REGION || 'ap-southeast-2' }}
       ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'documind/backend' }}
       ECS_CLUSTER: ${{ vars.ECS_CLUSTER || 'documind-cluster' }}
-      ECS_SERVICE: ${{ vars.ECS_SERVICE }}
+      ECS_SERVICE: ${{ vars.ECS_SERVICE || 'documind-backend' }}
       CONTAINER_NAME: ${{ vars.CONTAINER_NAME || 'backend' }}
     steps:
       - uses: actions/checkout@v4
@@ -46,7 +51,24 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
       - uses: aws-actions/amazon-ecr-login@v2
         id: ecr
+      - name: Prepare first deployment
+        if: inputs.bootstrap
+        env:
+          APP_SECRET_ARN: ${{ vars.APP_SECRET_ARN }}
+        run: |
+          : "${APP_SECRET_ARN:?Set APP_SECRET_ARN in GitHub Variables}"
+          test "$AWS_REGION" = ap-southeast-2
+          test "$ECS_CLUSTER" = documind-cluster
+          test "$ECS_SERVICE" = documind-backend
+          test "$CONTAINER_NAME" = backend
+          test "$(aws sts get-caller-identity --query Account --output text)" = 860302780431
+          aws cloudformation validate-template --template-body file://infra/web.yml
+          if ! aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" 2>ecr-error; then
+            grep -q RepositoryNotFoundException ecr-error || { cat ecr-error; exit 1; }
+            aws ecr create-repository --repository-name "$ECR_REPOSITORY"
+          fi
       - name: Read active task definition
+        if: '!inputs.bootstrap'
         run: |
           : "${ECS_SERVICE:?Set ECS_SERVICE in repository variables}"
           arn=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" --query 'services[0].taskDefinition' --output text)
@@ -60,7 +82,48 @@ jobs:
           docker build -t "$uri" .
           docker push "$uri"
           echo "uri=$uri" >> "$GITHUB_OUTPUT"
+      - name: Provision both services and check public routes
+        if: inputs.bootstrap
+        env:
+          APP_SECRET_ARN: ${{ vars.APP_SECRET_ARN }}
+          BACKEND_IMAGE: ${{ steps.image.outputs.uri }}
+          DOMAIN: ${{ vars.WEB_DOMAIN }}
+          CERTIFICATE: ${{ vars.ACM_CERTIFICATE_ARN }}
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          digest=$(aws ecr describe-images --repository-name documind/frontend --filter tagStatus=TAGGED \
+            --query 'sort_by(imageDetails,&imagePushedAt)[-1].imageDigest' --output text)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Push frontend to ECR first"; exit 1; }
+          stack=documind-web
+          if [[ -n "$DOMAIN" || -n "$CERTIFICATE" ]]; then
+            [[ "$DOMAIN" =~ ^[A-Za-z0-9.-]+$ && -n "$CERTIFICATE" ]] || exit 1
+          fi
+          aws cloudformation create-stack --stack-name "$stack" --template-body file://infra/web.yml \
+            --capabilities CAPABILITY_IAM --on-failure DELETE --parameters \
+            "ParameterKey=AppSecret,ParameterValue=$APP_SECRET_ARN" \
+            "ParameterKey=CertificateArn,ParameterValue=$CERTIFICATE" \
+            "ParameterKey=Domain,ParameterValue=$DOMAIN" \
+            "ParameterKey=BackendImage,ParameterValue=$BACKEND_IMAGE" \
+            "ParameterKey=FrontendImage,ParameterValue=$REGISTRY/documind/frontend@$digest"
+          if ! aws cloudformation wait stack-create-complete --stack-name "$stack"; then
+            aws cloudformation describe-stack-events --stack-name "$stack" \
+              --query "StackEvents[?ResourceStatus=='CREATE_FAILED'].[LogicalResourceId,ResourceStatusReason]"
+            exit 1
+          fi
+          url=$(aws cloudformation describe-stacks --stack-name "$stack" \
+            --query "Stacks[0].Outputs[?OutputKey=='WebUrl'].OutputValue | [0]" --output text)
+          dns=$(aws cloudformation describe-stacks --stack-name "$stack" \
+            --query "Stacks[0].Outputs[?OutputKey=='LoadBalancerDns'].OutputValue | [0]" --output text)
+          echo "ALB DNS $dns" >> "$GITHUB_STEP_SUMMARY"
+          options=()
+          if [[ -n "$DOMAIN" ]]; then
+            options+=(--connect-to "$DOMAIN:443:$dns:443")
+          fi
+          echo "Web URL $url" >> "$GITHUB_STEP_SUMMARY"
+          curl "${options[@]}" -fsS --retry 6 --retry-all-errors "$url/login" -o /dev/null
+          curl "${options[@]}" -fsS --retry 6 --retry-all-errors "$url/api/health" | jq -e '.status == "healthy"'
       - name: Update container image
+        if: '!inputs.bootstrap'
         id: task
         uses: aws-actions/amazon-ecs-render-task-definition@v1
         with:
@@ -68,6 +131,7 @@ jobs:
           container-name: ${{ env.CONTAINER_NAME }}
           image: ${{ steps.image.outputs.uri }}
       - name: Deploy to ECS
+        if: '!inputs.bootstrap'
         uses: aws-actions/amazon-ecs-deploy-task-definition@v2
         with:
           task-definition: ${{ steps.task.outputs.task-definition }}

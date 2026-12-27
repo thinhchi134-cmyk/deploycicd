@@ -1,0 +1,234 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Parameters:
+  FrontendImage:
+    Type: String
+  BackendImage:
+    Type: String
+  CertificateArn:
+    Type: String
+    Default: ''
+  Domain:
+    Type: String
+    Default: ''
+  AppSecret:
+    Type: String
+    AllowedPattern: 'arn:aws:secretsmanager:ap-southeast-2:860302780431:secret:documind/[^:]+'
+Conditions:
+  HasTLS: !Not [!Equals [!Ref CertificateArn, '']]
+Resources:
+  Documents:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+  Execution:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: ReadApplicationSecret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref AppSecret
+  Storage:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: Documents
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Documents.Arn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub '${Documents.Arn}/*'
+  Web:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: internet-facing
+      SecurityGroups: [sg-084a12e8f6d41d4d6]
+      Subnets: [subnet-072f361a0d0783588, subnet-05893fe9e288172a3]
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Web
+      Port: !If [HasTLS, 443, 80]
+      Protocol: !If [HasTLS, HTTPS, HTTP]
+      Certificates: !If [HasTLS, [{CertificateArn: !Ref CertificateArn}], !Ref 'AWS::NoValue']
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref FrontendTargets
+  ApiRoute:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref Listener
+      Priority: 1
+      Conditions:
+        - Field: path-pattern
+          Values: ['/api/*']
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref BackendTargets
+  FrontendTargets:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: vpc-0c284d2fe66c0226e
+      TargetType: ip
+      Protocol: HTTP
+      Port: 3000
+      HealthCheckPath: /login
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+  FrontendLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+  FrontendTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: documind-frontend
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '256'
+      Memory: '512'
+      ExecutionRoleArn: !GetAtt Execution.Arn
+      ContainerDefinitions:
+        - Name: frontend
+          Image: !Ref FrontendImage
+          Essential: true
+          PortMappings:
+            - ContainerPort: 3000
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref FrontendLogs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: ecs
+          Environment:
+            - {Name: HOSTNAME, Value: '0.0.0.0'}
+  FrontendService:
+    Type: AWS::ECS::Service
+    DependsOn: ApiRoute
+    Properties:
+      Cluster: documind-cluster
+      ServiceName: documind-frontend-v2
+      TaskDefinition: !Ref FrontendTask
+      LaunchType: FARGATE
+      DesiredCount: 1
+      HealthCheckGracePeriodSeconds: 90
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups: [sg-0852fb5bc8f005409]
+          Subnets: [subnet-011a474037689c25e, subnet-05c9cfae51763e952]
+      LoadBalancers:
+        - ContainerName: frontend
+          ContainerPort: 3000
+          TargetGroupArn: !Ref FrontendTargets
+  BackendTargets:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: vpc-0c284d2fe66c0226e
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8000
+      HealthCheckPath: /api/health
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+  BackendLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+  BackendTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: documind-backend
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '512'
+      Memory: '1024'
+      ExecutionRoleArn: !GetAtt Execution.Arn
+      TaskRoleArn: !GetAtt Storage.Arn
+      ContainerDefinitions:
+        - Name: backend
+          Image: !Ref BackendImage
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8000
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref BackendLogs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: ecs
+          Environment:
+            - {Name: ENVIRONMENT, Value: production}
+            - {Name: DATABASE_HOST, Value: app-database.c5q6w4yymx8l.ap-southeast-2.rds.amazonaws.com}
+            - {Name: DATABASE_NAME, Value: app_demo}
+            - {Name: DATABASE_PORT, Value: '5432'}
+            - {Name: S3_BUCKET, Value: !Ref Documents}
+            - {Name: S3_REGION, Value: !Ref AWS::Region}
+          Secrets:
+            - Name: SEED_DEMO_DATA
+              ValueFrom: !Sub '${AppSecret}:SEED_DEMO_DATA::'
+            - Name: DEMO_PASSWORD
+              ValueFrom: !Sub '${AppSecret}:DEMO_PASSWORD::'
+            - Name: DATABASE_USER
+              ValueFrom: !Sub '${AppSecret}:DATABASE_USER::'
+            - Name: DATABASE_PASSWORD
+              ValueFrom: !Sub '${AppSecret}:DATABASE_PASSWORD::'
+            - Name: JWT_SECRET
+              ValueFrom: !Sub '${AppSecret}:JWT_SECRET::'
+            - Name: OPENAI_API_KEY
+              ValueFrom: !Sub '${AppSecret}:OPENAI_API_KEY::'
+  BackendService:
+    Type: AWS::ECS::Service
+    DependsOn: ApiRoute
+    Properties:
+      Cluster: documind-cluster
+      ServiceName: documind-backend
+      TaskDefinition: !Ref BackendTask
+      LaunchType: FARGATE
+      DesiredCount: 1
+      HealthCheckGracePeriodSeconds: 90
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups: [sg-02ed48947aa34220b]
+          Subnets: [subnet-011a474037689c25e, subnet-05c9cfae51763e952]
+      LoadBalancers:
+        - ContainerName: backend
+          ContainerPort: 8000
+          TargetGroupArn: !Ref BackendTargets
+Outputs:
+  WebUrl:
+    Value: !If [HasTLS, !Sub 'https://${Domain}', !Sub 'http://${Web.DNSName}']
+  LoadBalancerDns:
+    Value: !GetAtt Web.DNSName
